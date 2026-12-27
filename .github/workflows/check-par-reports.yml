@@ -1,0 +1,135 @@
+name: Verify one-at-a-time PAR lookup and unavailable X and Y annotations
+on:
+  push:
+    branches: ['verify/par-xy-ad45e4e']
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.11', '3.12', '3.13', '3.14', '3.15']
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ad45e4ec2453d7f0f67c44c510671ff2a4d67aad
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+          allow-prereleases: true
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: false
+      - name: Verify sources and install
+        run: |
+          test "$(git rev-parse HEAD)" = ad45e4ec2453d7f0f67c44c510671ff2a4d67aad
+          uv sync --frozen --python "$(which python)"
+          .venv/bin/python -VV
+          mkdir -p old
+          cp -r src/bioutils old/
+          python - <<'PY'
+          from pathlib import Path
+          p=Path('src/bioutils/par.py')
+          s=p.read_text()
+          assert s.count('get_assemblies')==2
+          tp=Path('tests/test_par.py')
+          t=tp.read_text()
+          s=s.replace('import get_assemblies','import get_assembly, get_assembly_names')
+          s=s.replace('for assembly in get_assemblies().values()', 'for name in get_assembly_names()')
+          s=s.replace('for s in assembly["sequences"]', 'for s in get_assembly(name)["sequences"]')
+          s=s.replace('    return frozenset(', '    # Keep only one assembly report in memory while collecting accessions.\n    return frozenset(')
+          old="@pytest.mark.parametrize(\"ac\", [\"NC_000023.9\", \"NC_000024.7\"])\ndef test_sex_chromosome_without_par_data_is_rejected(ac):\n    # NCBI36 X and Y: known sex chromosomes, but no PAR data shipped, so\n    # answering False would be wrong rather than merely unknown."
+          new="@pytest.mark.parametrize(\"name\", [\"NCBI33\", \"NCBI34\", \"NCBI35\", \"NCBI36\"])\n@pytest.mark.parametrize(\"chrom\", [\"X\", \"Y\"])\ndef test_sex_chromosome_without_par_data_is_rejected(name, chrom):\n    # These assemblies have X and Y accessions but no PAR data.\n    ac = next(s[\"refseq_ac\"] for s in get_assembly(name)[\"sequences\"] if s[\"name\"] == chrom)"
+          assert t.count(old)==1
+          t=t.replace(old,new)
+          tp.write_text(t)
+          p.write_text(s)
+          PY
+          git diff --check
+          git diff -- src/bioutils/par.py tests/test_par.py
+          source .venv/bin/activate
+          PYTHONPATH="$PWD/old" python -m pytest -q tests/test_par.py -k test_sex_chromosome_without_par_data_is_rejected
+      - name: Verify all bundled accessions and measure first calls
+        run: |
+          source .venv/bin/activate
+          export PYTHONHASHSEED=0
+          cat > trial.py <<'PY'
+          from bioutils import par
+          import time,json,sys,os,tracemalloc
+          from pathlib import Path
+          assert Path(par.__file__).resolve().parent.parent==Path(sys.argv[1]).resolve(),par.__file__
+          def rss():
+              return int(next(l.split()[1] for l in Path('/proc/self/status').read_text().splitlines() if l.startswith("VmHWM:")))/1024
+          a=rss()
+          trace=sys.argv[2]=='trace'
+          if trace:tracemalloc.start()
+          t=time.perf_counter_ns()
+          assert par.get_par_regions('NC_000001.11')=={}
+          t=(time.perf_counter_ns()-t)/1e6
+          peak=tracemalloc.get_traced_memory()[1]/1048576 if trace else 0
+          if trace:tracemalloc.stop()
+          b=rss()
+          assert par._sex_chromosome_acs.cache_info().misses==1
+          print(json.dumps([a,b,t,peak]))
+          PY
+          python -u - <<'PY'
+          import os,sys,statistics,subprocess,json,platform,importlib.util
+          from bioutils import par
+          from bioutils.assemblies import get_assembly_names,get_assembly,get_assemblies
+          import bioutils
+          from pathlib import Path
+          print('ENV',platform.python_version(),par.__file__)
+          assert Path(par.__file__).resolve()==Path('src/bioutils/par.py').resolve()
+          spec=importlib.util.spec_from_file_location('bioutils.original','old/bioutils/par.py')
+          old=importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(old)
+          acs={'NC_99999999.99', 'X','NC_000023', '', 'nc_000023.11'}
+          keys=set()
+          for name in sorted(get_assembly_names()):
+              report=get_assembly(name)
+              assert report['name'] not in keys
+              keys.add(report['name'])
+              for s in report['sequences']:
+                  if s['refseq_ac']:acs.add(s['refseq_ac'])
+              if name.startswith('NCBI'):
+                  print('INPUT',name,[(s['name'],s['refseq_ac'])for s in report['sequences']if s['name'] in ('X','Y')])
+          assert len(keys)==len(get_assemblies())==30
+          assert par._sex_chromosome_acs()==old._sex_chromosome_acs()
+          print('CHECK assemblies',len(keys),'unique accessions and controls',len(acs),'XY',len(par._sex_chromosome_acs()))
+          def call(fn,*args):
+              try:return fn(*args)
+              except ValueError as e:return 'error',str(e)
+          for ac in acs:
+              assert call(par.get_par_regions,ac)==call(old.get_par_regions,ac)
+              for pos in (0,9999,10000,2781478,2781479,100000000,155701382,156030895):
+                  for fn in ['get_par_label','in_par']:
+                      assert call(getattr(par,fn),ac,pos)==call(getattr(old,fn),ac,pos)
+          print('MATCH',len(acs)*17,'results including error messages')
+          variants=['old','src']
+          for mode in ['plain','trace']:
+              data={v:[] for v in variants}
+              for i in range(14 if mode=='plain' else 6):
+                  for v in (variants if i%2==0 else variants[::-1]):
+                      row=json.loads(subprocess.check_output([sys.executable,'trial.py',v,mode],env=dict(os.environ,PYTHONPATH=str(Path(v).resolve()))))
+                      if i>=2:data[v].append(row)
+              for v in variants:
+                  print('RESULT',mode,v,len(data[v]),[round(statistics.median(col),4)for col in zip(*data[v])])
+                  print('SAMPLES',mode,v,[[round(k,3) for k in row] for row in data[v]])
+          PY
+      - name: Run tests and checks
+        if: always() && !cancelled()
+        run: |
+          source .venv/bin/activate
+          ruff check src/bioutils/par.py tests/test_par.py
+          ruff format --check src/bioutils/par.py tests/test_par.py
+          python -m pytest -q --tb=short
+          python -m pytest -q --doctest-modules src/bioutils/par.py
+          deptry src
+          if [ "${{ matrix.python }}" = "3.13" ]; then
+            mkdocs build -s
+          fi
