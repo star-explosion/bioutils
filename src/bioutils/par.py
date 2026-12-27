@@ -49,7 +49,7 @@ from importlib import resources
 from pathlib import Path
 from typing import TypedDict, cast
 
-from bioutils.assemblies import get_assemblies
+from bioutils.assemblies import get_assembly, get_assembly_names
 
 _data_dir = Path(str(resources.files("bioutils") / "_data" / "par"))
 
@@ -195,10 +195,11 @@ def _ac_regions() -> dict[str, dict[str, list[int]]]:
 @functools.cache
 def _sex_chromosome_acs() -> frozenset[str]:
     """X and Y accessions of every assembly in bioutils, with or without PAR data."""
+    # Keep only one assembly report in memory while collecting accessions.
     return frozenset(
         s["refseq_ac"]
-        for assembly in get_assemblies().values()
-        for s in assembly["sequences"]
+        for name in get_assembly_names()
+        for s in get_assembly(name)["sequences"]
         if s["name"] in ("X", "Y")
     )
 

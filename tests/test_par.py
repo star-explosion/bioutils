@@ -183,10 +183,11 @@ def test_non_accession_is_rejected(ac):
         in_par(ac, 1000000)
 
 
-@pytest.mark.parametrize("ac", ["NC_000023.9", "NC_000024.7"])
-def test_sex_chromosome_without_par_data_is_rejected(ac):
-    # NCBI36 X and Y: known sex chromosomes, but no PAR data shipped, so
-    # answering False would be wrong rather than merely unknown.
+@pytest.mark.parametrize("name", ["NCBI33", "NCBI34", "NCBI35", "NCBI36"])
+@pytest.mark.parametrize("chrom", ["X", "Y"])
+def test_sex_chromosome_without_par_data_is_rejected(name, chrom):
+    # These assemblies have X and Y accessions but no PAR data.
+    ac = next(s["refseq_ac"] for s in get_assembly(name)["sequences"] if s["name"] == chrom)
     with pytest.raises(ValueError, match="no PAR data for sequence"):
         in_par(ac, 1000000)
 
